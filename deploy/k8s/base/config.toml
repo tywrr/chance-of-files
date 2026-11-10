@@ -13,13 +13,18 @@ deadline = "180s"
 allowed_origins = ["https://claude.ai", "https://claude.com"]
 # The chance-of-files-data volume: index/index.db, state.db (jobs, links, audit) and staging/.
 state_dir = "/var/lib/chance-of-files"
+# pCloud's own API, with PCLOUD_TOKEN from the Secret. "rclone" needs an rclone rcd container
+# next to the core instead (see docs/setup.md).
+backend = "pcloud"
 
-[rclone]
-url = "http://127.0.0.1:5572"
-user = "core"
-# The remote the rclone container defines from env vars (RCLONE_CONFIG_PCLOUD_*).
-remote = "pcloud"
-# operations/about every 5 minutes (every 30 s while it fails).
+[pcloud]
+# Your account's region: api.pcloud.com (US) or eapi.pcloud.com (Europe).
+# scripts/pcloud-token.sh prints which.
+api = "api.pcloud.com"
+# Follow pCloud's change feed and re-walk changed folders within a minute; the scheduled walks
+# below keep running as a backstop.
+watch = true
+# userinfo every 5 minutes (every 30 s while it fails).
 health_every = "5m"
 
 [policy]
@@ -39,7 +44,7 @@ path = "/AGENTS.md"
 [limits]
 max_read_bytes = 100_000      # text per read_text_file call, under Claude's ~150k-character cap
 max_image_bytes = 1_572_864   # 1.5 MiB, before base64
-max_listing_bytes = 64_000_000 # one rclone listing; a 133k-entry recursive listing is ~35 MB
+max_listing_bytes = 64_000_000 # one pCloud listing; a 133k-entry recursive listing is ~35 MB
 
 [index]
 # index.db on the data volume. Walks hold back removals of more than 5% of a root until
@@ -66,7 +71,7 @@ default_ttl = "15m"
 max_ttl = "24h"
 bind = "net"                 # the first client's /24 (/64); a minor layer, Claude's egress is shared
 max_zip_bytes = "10GB"
-staging_max_bytes = "30GB"   # staging is <state_dir>/staging, which rclone sees read-only
+staging_max_bytes = "30GB"   # staging is <state_dir>/staging
 part_bytes = "90MiB"         # Cloudflare caps request bodies at 100 MB
 
 [disk]

@@ -8,12 +8,14 @@ pCloud has an [official MCP server](https://mcp.pcloud.com/mcp), and it's good a
 
 It has two halves:
 
-- **The core**, a Rust server (`chance-of-files`) that runs next to `rclone rcd` and `cloudflared` in one pod on any Kubernetes or k3s node you have (a NAS, a mini PC, a Raspberry Pi 5), or as three containers on a plain Docker host. rclone talks to pCloud's API with its own registered app, so no pCloud Drive mount and no laptop are involved.
+- **The core**, a Rust server (`chance-of-files`) that runs next to `cloudflared` in one pod on any Kubernetes or k3s node you have (a NAS, a mini PC, a Raspberry Pi 5), or as two containers on a plain Docker host. It talks to pCloud's API itself, with an OAuth token from a pCloud app you register, so no pCloud Drive mount, no rclone and no laptop are involved.
 - **The auth Worker**, a small TypeScript Worker on Cloudflare's **free** plan. It's the URL you add to Claude; it handles OAuth and forwards requests to the core through a Workers VPC service and a Cloudflare Tunnel that has no public hostname. Nothing on your network listens to the internet.
 
 Chance of Files is an independent, self-hosted project. It is not affiliated with, endorsed by or supported by pCloud or Anthropic; "pCloud" and "Claude" are their owners' trademarks, used here only to say what this works with.
 
 ## Status
+
+**0.5, November 2026: pCloud's own API.** The core calls pCloud's API directly with an OAuth token from your own pCloud app (`scripts/pcloud-token.sh`), so the rclone container is gone, and it follows pCloud's change feed: a change made in pCloud's apps reaches the index in about a minute, with the scheduled walks kept as a backstop. Images for amd64 and arm64 are published on ghcr.io. The rclone backend stays available (`backend = "rclone"`) for other remotes and the local dev loop.
 
 **0.4, November 2026: writes and links.** Write tools behind a separate `files:write` grant, each marked destructive so Claude asks first; deletes go to pCloud's trash; `policy.protected` folders (a photo backup, say) are never written. Folder moves, copies and deletes run as background jobs (`job_status`). Expiring links through the auth Worker: single files with `Range` resume, whole folders as streamed zips, and chunked uploads in parts of up to 90 MiB.
 
@@ -25,7 +27,7 @@ Chance of Files is an independent, self-hosted project. It is not affiliated wit
 
 ## Chance of Files or pCloud's own MCP server?
 
-| | [pCloud MCP](https://mcp.pcloud.com/mcp) (official) | Chance of Files 0.4 |
+| | [pCloud MCP](https://mcp.pcloud.com/mcp) (official) | Chance of Files 0.5 |
 |---|---|---|
 | Hosted by | pCloud | You: a pod on your own machine, plus a free Cloudflare Worker |
 | List folders, search names, file info | Yes | Yes |
@@ -97,7 +99,6 @@ flowchart LR
   subgraph pod["Pod chance-of-files (your machine)"]
     cfd["cloudflared<br/>outbound QUIC"]
     core["chance-of-files<br/>Rust, 127.0.0.1:8080"]
-    rclone["rclone rcd<br/>127.0.0.1:5572"]
     vol[("volume<br/>index.db, state.db,<br/>upload staging")]
   end
   pcloud[("pCloud API")]
@@ -106,15 +107,15 @@ flowchart LR
   auth --- kv
   auth -- "Bearer INTERNAL_TOKEN<br/>X-CoF-Scopes" --> vpc --> cfd --> core
   core --> vol
-  core -- "rc JSON, ranged reads" --> rclone --> pcloud
+  core -- "HTTPS: API calls, ranged reads,<br/>uploads, change feed" --> pcloud
 ```
 
 1. Claude calls `https://chance-of-files.<your-subdomain>.workers.dev/mcp` with an OAuth access token. The auth Worker checks it, replaces it with the internal token, adds the grant's scopes as `X-CoF-Scopes`, and forwards the request over its VPC service binding.
 2. The binding reaches the pod through a Cloudflare Tunnel; cloudflared hands the request to the core on loopback.
-3. The core checks the internal token, applies your path policy (hidden folders never reach rclone), and runs the tool: listing, search and audit tools answer from the index; reads and `get_file_info` call rclone's remote-control API, which calls pCloud.
-4. Writes go through rclone to pCloud; once pCloud confirms, the core updates its index at once (so the next walk doesn't undo it). Folder moves, copies and deletes run as rclone jobs, recorded in `state.db`; when one finishes, the core re-walks the folders it touched.
-5. A link request (`/dl/…`, `/ul/…`) reaches the Worker, which checks the link's signature and expiry before anything reaches your network, then forwards it the same way. The core checks the link against `state.db` (revoked? over its byte cap? another network?), logs the use, and streams: a file from rclone with the range it asked for, a zip built on the fly, or an upload part into a staging directory on the volume.
-6. In the background the core walks each configured root (every 30 minutes by default) and updates the index; hidden folders are never fetched, not even their names.
+3. The core checks the internal token, applies your path policy (hidden folders never reach pCloud), and runs the tool: listing, search and audit tools answer from the index; reads and `get_file_info` call pCloud's API.
+4. Writes go to pCloud's API; once pCloud confirms, the core updates its index at once (so the next walk doesn't undo it). Folder copies and deletes run as background jobs, recorded in `state.db`; when one finishes, the core re-walks the folders it touched.
+5. A link request (`/dl/…`, `/ul/…`) reaches the Worker, which checks the link's signature and expiry before anything reaches your network, then forwards it the same way. The core checks the link against `state.db` (revoked? over its byte cap? another network?), logs the use, and streams: a file from pCloud with the range it asked for, a zip built on the fly, or an upload part into a staging directory on the volume.
+6. In the background the core follows pCloud's change feed and re-walks the folders it names, and walks each configured root on a schedule (every 30 minutes by default) as a backstop; hidden folders are never fetched, not even their names.
 
 [docs/architecture.md](docs/architecture.md) has the details and the reasons.
 
@@ -125,9 +126,9 @@ flowchart LR
 - **Claude asks before every change and every link**, and deletes go to pCloud's trash, never further: the core has no way to empty it or delete permanently.
 - **Protected folders are never written.** `policy.protected` (say `/Backups/Immich`) stays visible, readable and linkable, but every write at or under it is refused, as is any move or copy into or out of it, and any move, copy or delete of a folder that contains it.
 - **Links are short-lived and accounted for.** 128 random bits plus an HMAC (`LINK_KEY`) make a link unguessable; the Worker rejects bad or expired ones before they reach your network. Each expires in 15 minutes by default, stops after 3 times its payload, is listed with every use in `list_links`, and can be revoked. The first network (/24) to use a link binds it, but that's a minor layer: Claude's and Duet's traffic leaves from Anthropic's shared addresses, so it keeps out the open internet, not other Claude users. Rotating `LINK_KEY` kills every link at once.
-- **Nothing listens on your network.** cloudflared dials out; the tunnel has no public hostname and is reachable only from Workers bound to its VPC service. The core and rclone listen on the pod's loopback, a NetworkPolicy denies all ingress, and the pod runs under the `restricted` Pod Security profile (non-root, read-only root filesystem, no capabilities, no service-account token, no hostPath).
-- **Hidden paths are enforced in one place.** The core's `policy.hidden` list is checked on normalized paths before any rclone call, and the index walks go around hidden folders without fetching them, so their names are never in `index.db`; rclone itself runs with no filters (they don't stop single-object calls, and they'd slow listings down; see [phase 0](docs/design/phase0-rclone.md)). Hide your Crypto Folder and anything else Claude shouldn't see.
-- **The internal token is the core's only door.** The core refuses every `/mcp` request without it (constant-time compare) and trusts `X-CoF-Scopes` only on requests that carry it. rclone's rc password never leaves the pod.
+- **Nothing listens on your network.** cloudflared dials out; the tunnel has no public hostname and is reachable only from Workers bound to its VPC service. The core listens on the pod's loopback, a NetworkPolicy denies all ingress, and the pod runs under the `restricted` Pod Security profile (non-root, read-only root filesystem, no capabilities, no service-account token, no hostPath).
+- **Hidden paths are enforced in one place.** The core's `policy.hidden` list is checked on normalized paths before any pCloud call, and the index walks go around hidden folders without fetching them, so their names are never in `index.db`. Hide your Crypto Folder and anything else Claude shouldn't see.
+- **The internal token is the core's only door.** The core refuses every `/mcp` request without it (constant-time compare) and trusts `X-CoF-Scopes` only on requests that carry it.
 
 What it doesn't protect against:
 
@@ -137,8 +138,8 @@ What it doesn't protect against:
 
 ## Limitations
 
-- **A machine that runs containers, always on.** A single-node k3s on a NAS is the reference setup; any Kubernetes works, and so does Docker (see [setup](docs/setup.md#running-on-plain-docker)). At rest the pod uses roughly 150 MB of RAM (rclone idles at about 85 MB); a walk of a 133k-file folder briefly takes rclone to about 440 MB.
-- **The index is as fresh as the last walk.** pCloud has no change feed for rclone's app, so the core polls: every 30 minutes by default, per root. Changes made elsewhere show up after the next walk (or `refresh_index`); headers say "as of" when. `get_file_info` and `list_folder live=true` always ask pCloud.
+- **A machine that runs containers, always on.** A single-node k3s on a NAS is the reference setup; any Kubernetes works, and so does Docker (see [setup](docs/setup.md#running-on-plain-docker)). At rest the core uses well under 100 MB of RAM; a walk of a 133k-file folder briefly holds its ~35 MB listing, parsed, in memory (a few hundred MB).
+- **The index is a minute or so behind.** Changes made elsewhere reach it through pCloud's change feed about 20 seconds after they settle, plus the re-walk; the scheduled walks catch anything the feed missed. Headers say "as of" when. `get_file_info` and `list_folder live=true` always ask pCloud.
 - **Workers VPC is free while it's in beta.** If that changes, the fallback is a tunnel public hostname behind Cloudflare Access ([design, Risks](docs/design/v2.md#risks)).
 - **Claude's limits:** a tool result is capped at about 150,000 characters (reads are paged) and a call at 240 seconds; the core stops at 180 s (`server.deadline`), and long folder operations run as jobs instead.
 - **Uploads go in parts.** Cloudflare caps every request body at 100 MB on the free plan, so uploads over 5 MB use an upload link with parts of up to 90 MiB. They're staged on the pod's volume before going to pCloud, so the volume needs free space for the biggest upload (`links.staging_max_bytes`).
@@ -152,7 +153,7 @@ What it doesn't protect against:
 
 | Doc | Read it for |
 |---|---|
-| [Setup](docs/setup.md) | Running your own: the rclone remote, the tunnel and VPC service, the image, the pod, the auth Worker, the connector in Claude, links for Duet |
+| [Setup](docs/setup.md) | Running your own: the pCloud token, the tunnel and VPC service, the image, the pod, the auth Worker, the connector in Claude, links for Duet |
 | [Development](docs/development.md) | The local loop, tests, building images, Claude Code and MCP Inspector |
 | [Architecture](docs/architecture.md) | Components, request flow, auth layers and scopes, the index, the config file, limits |
 | [Roadmap](docs/roadmap.md) | Mirror and full text, the pCloud API backend |
@@ -173,7 +174,8 @@ mise run build-image  # static musl binaries -> OCI archives in target/oci
 | Path | What |
 |---|---|
 | `crates/core` | The MCP endpoint, JSON-RPC, tools, `Storage` trait, policy and scopes. No I/O of its own |
-| `crates/rclone` | `Storage` over rclone's remote-control API |
+| `crates/pcloud` | `Storage` over pCloud's HTTP API with an OAuth token, and its `diff` change feed |
+| `crates/rclone` | `Storage` over rclone's remote-control API (other remotes, the dev loop) |
 | `crates/webdav` | `Storage` over WebDAV, for a local folder or NAS |
 | `crates/index` | The metadata index (SQLite): split walks, walk guards, folder totals, duplicate hashing, the audit queries |
 | `crates/server` | The `chance-of-files` binary: axum, config, `/mcp`, the `/dl` and `/ul` link handlers, background walks and jobs, `/healthz`, `/readyz` |

@@ -6,9 +6,10 @@
         localhost/chance-of-files:0.2.0 chance-of-files-0.2.0-arm64.tar
 
 The image holds only /usr/local/bin/chance-of-files and an empty /tmp. A static musl build needs
-nothing else: the core talks plain HTTP to rclone on loopback, so it needs no certificates, and no
-DNS. `k3s ctr -n k8s.io images import OUT.tar` (or `docker load`) loads it. deploy/build-image.sh
-drives this. Text extraction (0.5, pdftotext) will need a Debian-based image instead.
+nothing else: the TLS roots for pCloud are compiled in (webpki-roots), and DNS uses the
+/etc/resolv.conf the container runtime mounts. `k3s ctr -n k8s.io images import OUT.tar` (or
+`docker load`) loads it; deploy/build-image.sh drives this locally, and .github/workflows/image.yml
+pushes it to ghcr.io with skopeo. Text extraction (pdftotext) will need a Debian-based image.
 """
 
 import hashlib

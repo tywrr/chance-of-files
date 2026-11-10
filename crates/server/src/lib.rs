@@ -8,9 +8,11 @@
 //! - `GET /readyz`: rclone answers `operations/about`. No auth, no details.
 //! - `/dl/<token>/<name>`, `/ul/<token>`: links (see [`links`]); the internal token too.
 
+pub mod backend;
 pub mod config;
 pub mod links;
 pub mod state;
+pub mod watch;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

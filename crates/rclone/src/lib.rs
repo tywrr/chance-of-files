@@ -213,6 +213,8 @@ impl RcloneStorage {
                 ));
             }
         }
+        // See Cargo.toml: harmless when another provider is already installed.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             // Loopback: a proxy from the environment must never see the rc password.

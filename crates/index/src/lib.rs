@@ -118,6 +118,22 @@ impl IndexHandle {
             .map_err(query::db_error)
     }
 
+    /// The indexed path of a backend id (`d123`), if the index has it. pCloud's change feed
+    /// names folders by id; this turns them back into folders to re-walk.
+    pub fn path_of_id(&self, id: &str) -> Option<String> {
+        if id == "d0" {
+            return Some("/".into());
+        }
+        let reader = self.reader().ok()?;
+        reader
+            .query_row(
+                "SELECT path FROM entries WHERE remote_id = ?1 AND deleted_at IS NULL LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     /// Records a confirmed delete of our own (to the trash).
     pub fn record_own_delete(&self, path: &str) -> IndexResult<u64> {
         self.shared

@@ -1,4 +1,4 @@
-# Chance of Files v2 on any Kubernetes or k3s node: one pod with the core, rclone rcd and cloudflared.
+# Chance of Files v2 on any Kubernetes or k3s node: one pod with the core and cloudflared.
 # Render: kubectl kustomize deploy/k8s/base. Apply with deploy/k8s/apply.sh, which also creates the
 # Secret this base expects (it is never part of the manifests).
 #
@@ -20,4 +20,4 @@ configMapGenerator:
     files: [config.toml]
 images:
   - name: ghcr.io/tywrr/chance-of-files
-    newTag: "0.4.0"
+    newTag: "0.5.0"

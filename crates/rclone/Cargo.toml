@@ -13,6 +13,9 @@ bytes.workspace = true
 futures-util.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+# Never used for rclone (plain HTTP on loopback), but the pCloud backend turns on reqwest's
+# rustls in the same build, and a reqwest client then needs a process-wide crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 # Big listings are parsed on the blocking pool as they arrive.

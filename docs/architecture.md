@@ -1,6 +1,17 @@
 # Architecture
 
-How Chance of Files 0.3 is put together, and why. For running it, see [setup.md](setup.md); for working on it, [development.md](development.md). The full design, with what comes after 0.3, is [design/v2.md](design/v2.md).
+How Chance of Files is put together, and why. For running it, see [setup.md](setup.md); for working on it, [development.md](development.md). The full design, with what comes after 0.3, is [design/v2.md](design/v2.md).
+
+## Since 0.5: pCloud's own API
+
+From 0.5 the core talks to pCloud itself (`[server] backend = "pcloud"`, `crates/pcloud`), with an OAuth token from the owner's own pCloud app, and the pod has no rclone container. What changes against the rclone design below, which still describes `backend = "rclone"`:
+
+- **Calls.** A closed set of pCloud methods (`listfolder`, `stat`, `checksumfile`, `getfilelink`, `createfolderifnotexists`, `renamefile`/`renamefolder`, `copyfile`/`copyfolder`, `deletefile`/`deletefolderrecursive`, `uploadfile`, `userinfo`, `diff`), each a form POST over TLS with the token in the body. Nothing can empty the trash, delete revisions or make public links. Every call takes a `path`, so a `CheckedPath` goes straight to pCloud and no id cache can go stale.
+- **Walks.** `listfolder recursive=1` is one call per subtree, split around hidden paths and child roots exactly as before; answers are capped at `limits.max_listing_bytes` and parsed on the blocking pool.
+- **Reads.** `getfilelink` gives a short-lived URL on a `*.pcloud.com` content host (anything else is refused), fetched with `Range`; links and zips stream from there.
+- **Writes.** File operations and folder renames are single calls. Folder copies (`copyfolder` into a fresh target) and deletes (`deletefolderrecursive`, to the trash) run as background tasks in the core; after a restart they report `lost`, and the core re-walks what they touched. Uploads go straight from `staging/` to `uploadfile`, streamed; a file over a file on `move` trashes the old one first.
+- **Freshness.** `crates/server/src/watch.rs` long-polls `diff`, gathers changes for ~20 s, maps the folder ids they name back to paths through the index, and asks for re-walks of those folders (`/` when a change can't be placed). Scheduled walks keep running as a backstop.
+- **TLS.** rustls with ring and the Mozilla roots compiled in, so the image stays one static binary.
 
 ## Components
 

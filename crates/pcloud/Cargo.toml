@@ -1,0 +1,27 @@
+[package]
+name = "chance-of-files-pcloud"
+description = "Chance of Files storage backend over pCloud's HTTP API, with an OAuth access token"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chance-of-files-core.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+# TLS to api.pcloud.com and the download hosts: rustls with ring and the Mozilla roots built in,
+# so the static image needs no certificate bundle and no C toolchain beyond ring's.
+reqwest = { workspace = true, features = ["form", "multipart", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+serde.workspace = true
+# Folder trees nest deeper than the default recursion limit allows.
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "fs"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
+
+[dev-dependencies]
+chance-of-files-core = { workspace = true, features = ["testing"] }
+axum = { workspace = true, features = ["json", "form", "query", "multipart"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

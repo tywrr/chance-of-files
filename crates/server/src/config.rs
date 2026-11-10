@@ -9,6 +9,7 @@ use chance_of_files_core::{
     Bind, CLAUDE_ORIGINS, LinkKey, LinkSettings, Policy, ServerConfig, WRITE_TOOLS,
 };
 use chance_of_files_index::{IndexConfig, RootConfig};
+use chance_of_files_pcloud::PcloudConfig;
 use chance_of_files_rclone::RcloneConfig;
 use serde::Deserialize;
 
@@ -20,6 +21,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/chance-of-files/config.toml";
 struct File {
     server: ServerSection,
     rclone: RcloneSection,
+    pcloud: PcloudSection,
     policy: PolicySection,
     guide: GuideSection,
     limits: LimitsSection,
@@ -109,6 +111,8 @@ impl Default for DiskSection {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct ServerSection {
+    /// `rclone` (rclone rcd in the pod) or `pcloud` (pCloud's API with PCLOUD_TOKEN).
+    backend: String,
     listen: String,
     deadline: String,
     allowed_origins: Vec<String>,
@@ -118,10 +122,31 @@ struct ServerSection {
 impl Default for ServerSection {
     fn default() -> Self {
         Self {
+            backend: "rclone".into(),
             listen: "127.0.0.1:8080".into(),
             deadline: "180s".into(),
             allowed_origins: Vec::new(),
             state_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct PcloudSection {
+    /// `api.pcloud.com` (US accounts) or `eapi.pcloud.com` (Europe).
+    api: String,
+    /// Follow pCloud's change feed and re-walk the folders it names.
+    watch: bool,
+    health_every: String,
+}
+
+impl Default for PcloudSection {
+    fn default() -> Self {
+        Self {
+            api: "api.pcloud.com".into(),
+            watch: true,
+            health_every: "5m".into(),
         }
     }
 }
@@ -233,12 +258,23 @@ impl Default for LimitsSection {
     }
 }
 
+/// Which storage backend the server talks to.
+#[derive(Debug)]
+pub enum Backend {
+    Rclone(RcloneConfig),
+    Pcloud {
+        config: PcloudConfig,
+        /// Follow pCloud's `diff` feed.
+        watch: bool,
+    },
+}
+
 /// Everything the server needs, checked.
 pub struct Settings {
     pub listen: SocketAddr,
     pub core: ServerConfig,
     pub policy: Policy,
-    pub rclone: RcloneConfig,
+    pub backend: Backend,
     pub internal_token: String,
     pub max_body_bytes: usize,
     pub state_dir: Option<PathBuf>,
@@ -247,7 +283,7 @@ pub struct Settings {
     /// The index is on (`[index].enabled`, the default) but neither `[index].dir` nor
     /// `[server].state_dir` says where to keep it, so it is off: worth a warning.
     pub index_needs_dir: bool,
-    /// How often rclone's health is checked while it works.
+    /// How often the backend's health is checked while it works.
     pub health_every: Duration,
     /// Where upload parts and small writes are staged: `[links] staging`, else
     /// `<state_dir>/staging`. rclone must see it at the same path.
@@ -266,7 +302,7 @@ impl std::fmt::Debug for Settings {
             .field("listen", &self.listen)
             .field("core", &self.core)
             .field("policy", &self.policy)
-            .field("rclone", &self.rclone)
+            .field("backend", &self.backend)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("state_dir", &self.state_dir)
             .field("index", &self.index)
@@ -300,7 +336,13 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
             .ok_or_else(|| format!("the {name} environment variable is not set"))
     };
     let internal_token = secret("INTERNAL_TOKEN")?;
-    let rc_pass = secret("RC_PASS")?;
+    let backend_name = file.server.backend.trim().to_ascii_lowercase();
+    if !matches!(backend_name.as_str(), "rclone" | "pcloud") {
+        return Err(format!(
+            "server.backend {:?}: use \"rclone\" or \"pcloud\"",
+            file.server.backend
+        ));
+    }
 
     let listen: SocketAddr = file.server.listen.parse().map_err(|_| {
         format!(
@@ -353,10 +395,14 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         }
     }
 
-    let health_every =
-        duration(&file.rclone.health_every).map_err(|e| format!("rclone.health_every: {e}"))?;
+    let (section, every) = if backend_name == "pcloud" {
+        ("pcloud", &file.pcloud.health_every)
+    } else {
+        ("rclone", &file.rclone.health_every)
+    };
+    let health_every = duration(every).map_err(|e| format!("{section}.health_every: {e}"))?;
     if health_every < Duration::from_secs(10) {
-        return Err("rclone.health_every must be at least 10s".into());
+        return Err(format!("{section}.health_every must be at least 10s"));
     }
     let index = index_config(&file.index, file.server.state_dir.as_deref())?;
     let index_needs_dir = file.index.enabled && index.is_none();
@@ -413,19 +459,31 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         max_inline_bytes,
         ..ServerConfig::default()
     };
-    let rclone = RcloneConfig {
-        url: file.rclone.url,
-        user: file.rclone.user,
-        password: rc_pass,
-        remote: file.rclone.remote,
-        max_listing_bytes: limits.max_listing_bytes,
-        staging: staging.clone(),
+    let backend = if backend_name == "pcloud" {
+        Backend::Pcloud {
+            config: PcloudConfig {
+                api: file.pcloud.api,
+                token: secret("PCLOUD_TOKEN")?,
+                max_listing_bytes: limits.max_listing_bytes,
+                staging: staging.clone(),
+            },
+            watch: file.pcloud.watch,
+        }
+    } else {
+        Backend::Rclone(RcloneConfig {
+            url: file.rclone.url,
+            user: file.rclone.user,
+            password: secret("RC_PASS")?,
+            remote: file.rclone.remote,
+            max_listing_bytes: limits.max_listing_bytes,
+            staging: staging.clone(),
+        })
     };
     Ok(Settings {
         listen,
         core,
         policy,
-        rclone,
+        backend,
         internal_token,
         max_body_bytes: limits.max_body_bytes,
         state_dir,
@@ -601,8 +659,50 @@ mod tests {
         match name {
             "INTERNAL_TOKEN" => Some("internal-token-of-some-length\n".into()),
             "RC_PASS" => Some("rc-pass".into()),
+            "PCLOUD_TOKEN" => Some("pcloud-token".into()),
             _ => None,
         }
+    }
+
+    fn rclone(s: &Settings) -> &RcloneConfig {
+        match &s.backend {
+            Backend::Rclone(config) => config,
+            other => panic!("not rclone: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pcloud_backend() {
+        let env = |name: &str| match name {
+            "INTERNAL_TOKEN" => Some("internal-token-of-some-length".into()),
+            "PCLOUD_TOKEN" => Some("pcloud-token\n".into()),
+            _ => None,
+        };
+        let s = parse(
+            "[server]\nbackend = \"pcloud\"\n[pcloud]\napi = \"eapi.pcloud.com\"\nwatch = false\n",
+            &env,
+        )
+        .unwrap();
+        match &s.backend {
+            Backend::Pcloud { config, watch } => {
+                assert_eq!(config.api, "eapi.pcloud.com");
+                assert_eq!(config.token, "pcloud-token");
+                assert!(!watch);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!format!("{s:?}").contains("pcloud-token"));
+        // RC_PASS isn't needed, PCLOUD_TOKEN is.
+        let err = parse("[server]\nbackend = \"pcloud\"\n", &|n: &str| {
+            (n == "INTERNAL_TOKEN").then(|| "t".repeat(40))
+        })
+        .err()
+        .unwrap();
+        assert!(err.contains("PCLOUD_TOKEN"), "{err}");
+        let err = parse("[server]\nbackend = \"webdav\"\n", &env)
+            .err()
+            .unwrap();
+        assert!(err.contains("server.backend"), "{err}");
     }
 
     #[test]
@@ -611,9 +711,9 @@ mod tests {
         assert_eq!(s.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(s.core.deadline, Duration::from_secs(180));
         assert_eq!(s.core.guide_path.as_deref(), Some("/AGENTS.md"));
-        assert_eq!(s.rclone.url, "http://127.0.0.1:5572");
-        assert_eq!(s.rclone.remote, "pcloud");
-        assert_eq!(s.rclone.user, "core");
+        assert_eq!(rclone(&s).url, "http://127.0.0.1:5572");
+        assert_eq!(rclone(&s).remote, "pcloud");
+        assert_eq!(rclone(&s).user, "core");
         assert_eq!(s.internal_token, "internal-token-of-some-length");
         assert!(s.policy.hidden().is_empty());
         assert!(s.unknown_keys.is_empty());
@@ -673,8 +773,8 @@ mod tests {
         assert!(s.core.guide_path.is_none());
         assert_eq!(s.core.max_read_bytes, 1000);
         assert_eq!(s.core.search_limit, 7);
-        assert_eq!(s.rclone.max_listing_bytes, 3000);
-        assert_eq!(s.rclone.remote, "drive:");
+        assert_eq!(rclone(&s).max_listing_bytes, 3000);
+        assert_eq!(rclone(&s).remote, "drive:");
         assert!(s.policy.check("/crypto folder/x").is_err());
         assert_eq!(s.unknown_keys, ["limits.typo_key"]);
     }
@@ -809,7 +909,7 @@ mod tests {
             s.staging.as_deref(),
             Some(Path::new("/var/lib/cof/staging"))
         );
-        assert_eq!(s.rclone.staging, s.staging);
+        assert_eq!(rclone(&s).staging, s.staging);
         let links = s.links.unwrap();
         assert_eq!(
             links.public_url.as_deref(),

@@ -1,4 +1,5 @@
-# chance-of-files configuration (v0.4: the metadata index, write tools, jobs and links).
+# chance-of-files configuration (v0.5: pCloud's own API as the backend; the metadata index,
+# write tools, jobs and links).
 #
 # The server reads this file from --config, else $CHANCE_OF_FILES_CONFIG, else
 # /etc/chance-of-files/config.toml. Every key is optional; the values below are the defaults.
@@ -6,7 +7,9 @@
 #
 # Secrets never go in this file. They come from the environment:
 #   INTERNAL_TOKEN  the bearer token the auth Worker sends on every request
-#   RC_PASS         the password of rclone's remote-control API (user [rclone].user)
+#   PCLOUD_TOKEN    with backend = "pcloud": your pCloud app's OAuth access token
+#                   (scripts/pcloud-token.sh makes one)
+#   RC_PASS         with backend = "rclone": the password of rclone's remote-control API
 #   LINK_KEY        signs download and upload links (the auth Worker has the same value);
 #                   without it there are no links
 #
@@ -28,8 +31,22 @@ allowed_origins = []
 # their use, the audit log of writes) and "staging" (upload parts). Without it the server is
 # read-only: no write tools, jobs or links. In the pod: the chance-of-files-data volume.
 # state_dir = "/var/lib/chance-of-files"
+# Where the files are: "pcloud" calls pCloud's API directly with PCLOUD_TOKEN; "rclone" goes
+# through an rclone rcd on loopback (any rclone remote; the local dev loop uses it).
+backend = "rclone"
+
+[pcloud]
+# Used with backend = "pcloud". The account's API host: api.pcloud.com (US) or eapi.pcloud.com
+# (Europe); scripts/pcloud-token.sh says which.
+api = "api.pcloud.com"
+# Follow pCloud's change feed (diff) and re-walk the folders that changed, about 20 s after a
+# change. The scheduled walks in [index] keep running as a backstop.
+watch = true
+# How often the server checks that pCloud answers (userinfo); every 30 s while it fails.
+health_every = "5m"
 
 [rclone]
+# Used with backend = "rclone".
 # rclone rcd's remote-control address. Plain http on loopback only: the rc password can read
 # any file in the rclone container, so it never leaves the pod.
 url = "http://127.0.0.1:5572"

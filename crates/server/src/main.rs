@@ -1,4 +1,5 @@
-//! `chance-of-files`: the MCP server, in a pod next to `rclone rcd` and cloudflared.
+//! `chance-of-files`: the MCP server, in a pod next to cloudflared (and `rclone rcd`, with the
+//! rclone backend).
 //!
 //! ```text
 //! chance-of-files [--config PATH]
@@ -6,7 +7,8 @@
 //!
 //! The config file comes from `--config`, else `CHANCE_OF_FILES_CONFIG`, else
 //! `/etc/chance-of-files/config.toml`. Secrets come from the environment: `INTERNAL_TOKEN`
-//! (what the auth Worker sends as a bearer token), `RC_PASS` (rclone's rc password) and
+//! (what the auth Worker sends as a bearer token), `PCLOUD_TOKEN` (pCloud's OAuth token, with
+//! `backend = "pcloud"`) or `RC_PASS` (rclone's rc password, with the rclone backend), and
 //! `LINK_KEY` (signs links; without it there are no links). Logs are JSON lines on stdout;
 //! `RUST_LOG` filters them (default `info`).
 
@@ -15,15 +17,17 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use chance_of_files_core::{Health, McpServer, StateStore};
+use chance_of_files_pcloud::PcloudStorage;
 use chance_of_files_rclone::RcloneStorage;
-use chance_of_files_server::config::{self, DEFAULT_CONFIG_PATH};
+use chance_of_files_server::backend::AnyStorage;
+use chance_of_files_server::config::{self, Backend, DEFAULT_CONFIG_PATH};
 use chance_of_files_server::links::{LinkServer, housekeeping};
 use chance_of_files_server::state::State;
 use chance_of_files_server::{App, health_loop, router};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: chance-of-files [--config PATH]\n\nSee config.example.toml for the \
-                     file; INTERNAL_TOKEN, RC_PASS and LINK_KEY come from the environment.";
+                     file; INTERNAL_TOKEN, PCLOUD_TOKEN or RC_PASS, and LINK_KEY come from the environment.";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -127,8 +131,15 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
             None
         }
     };
-    let storage = Arc::new(RcloneStorage::new(settings.rclone)?);
-    let fs = storage.fs().to_owned();
+    let mut watch = false;
+    let storage = Arc::new(match settings.backend {
+        Backend::Rclone(config) => AnyStorage::Rclone(RcloneStorage::new(config)?),
+        Backend::Pcloud { config, watch: w } => {
+            watch = w;
+            AnyStorage::Pcloud(PcloudStorage::new(config)?)
+        }
+    });
+    let fs = storage.describe();
     let health = Arc::new(Health::new());
     let mut mcp = McpServer::new(storage.clone(), settings.core)
         .with_policy(settings.policy.clone())
@@ -153,12 +164,14 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
 
     // Without a usable index the server still works, live, as v0.2 did.
     let mut indexer = None;
+    let mut index_handle = None;
     match settings.index {
         None if settings.index_needs_dir => tracing::warn!(
             "the index is off: neither [index].dir nor [server].state_dir is set, so there is \
-             nowhere to keep it; every tool asks rclone directly and the audit tools are missing"
+             nowhere to keep it; every tool asks the backend directly and the audit tools are \
+             missing"
         ),
-        None => tracing::info!("the index is turned off; every tool asks rclone directly"),
+        None => tracing::info!("the index is turned off; every tool asks the backend directly"),
         Some(config) => {
             let dir = config.dir.display().to_string();
             let roots: Vec<String> = config.roots.iter().map(|r| r.path.clone()).collect();
@@ -170,6 +183,7 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
             ) {
                 Ok((handle, background)) => {
                     tracing::info!(dir = %dir, ?roots, "index open");
+                    index_handle = Some(handle.clone());
                     mcp = mcp.with_index(handle);
                     indexer = Some(background);
                 }
@@ -185,21 +199,21 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
     }
     let app = Arc::new(app);
 
-    // rclone may start after us in the pod; capabilities are looked up until it answers, and
-    // only then do health checks and walks start.
+    // rclone may start after us in the pod, and pCloud may be unreachable for a while: the
+    // backend is asked until it answers, and only then do health checks and walks start.
     let probe = app.clone();
     let health_every = settings.health_every;
     tokio::spawn(async move {
         let mut wait = std::time::Duration::from_secs(1);
         loop {
-            match probe.mcp.storage().load_capabilities().await {
+            match probe.mcp.storage().ready().await {
                 Ok(caps) => {
                     let hashes: Vec<&str> = caps.hashes.iter().map(|h| h.name()).collect();
-                    tracing::info!(remote = %fs, ?hashes, dir_move = caps.server_dir_move, "rclone is up");
+                    tracing::info!(remote = %fs, ?hashes, dir_move = caps.server_dir_move, "storage is up");
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!(remote = %fs, error = %e, "rclone not reachable yet");
+                    tracing::warn!(remote = %fs, error = %e, "storage not reachable yet");
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(std::time::Duration::from_secs(60));
                 }
@@ -212,6 +226,15 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
         ));
         tokio::spawn(jobs_loop(probe.clone()));
         tokio::spawn(housekeeping(probe.clone()));
+        match index_handle {
+            Some(index) if watch => {
+                tokio::spawn(chance_of_files_server::watch::follow(
+                    probe.mcp.storage().clone(),
+                    index,
+                ));
+            }
+            _ => {}
+        }
         if let Some(indexer) = indexer {
             indexer.run().await;
         }
@@ -234,9 +257,9 @@ async fn serve(settings: config::Settings) -> Result<(), String> {
 }
 
 /// Follows async folder jobs to the end, so the index learns about them even if nobody asks
-/// job_status. Checking for running jobs is one query on state.db; rclone is asked only about
-/// jobs that run.
-async fn jobs_loop(app: Arc<App<Arc<RcloneStorage>>>) {
+/// job_status. Checking for running jobs is one query on state.db; the backend is asked only
+/// about jobs that run.
+async fn jobs_loop(app: Arc<App<Arc<AnyStorage>>>) {
     let Some(state) = app.mcp.state().cloned() else {
         return;
     };

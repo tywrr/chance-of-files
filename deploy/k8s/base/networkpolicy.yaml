@@ -1,4 +1,4 @@
-# Nothing connects to this pod: cloudflared dials out, and the core and rclone listen on loopback.
+# Nothing connects to this pod: cloudflared dials out, and the core listens on loopback.
 # Egress is what the pod needs and nothing else: DNS, HTTPS (pCloud's API and downloads,
 # cloudflared's edge discovery) and 7844 (the tunnel itself, QUIC over UDP or the TCP fallback).
 # On a cluster without a NetworkPolicy controller this is inert, which is harmless.

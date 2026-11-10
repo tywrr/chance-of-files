@@ -1,6 +1,6 @@
 # Setup
 
-Running your own Chance of Files 0.4, step by step: an rclone remote for your pCloud, a Cloudflare Tunnel and Workers VPC service, the core's pod on your own Kubernetes or k3s node, the auth Worker, then the connector in Claude, the index's first walk, and links for Claude Duet. Allow about an hour.
+Running your own Chance of Files 0.5, step by step: a token from your own pCloud app, a Cloudflare Tunnel and Workers VPC service, the core's pod on your own Kubernetes or k3s node, the auth Worker, then the connector in Claude, the index's first walk, and links for Claude Duet. Allow about an hour.
 
 Chance of Files is an independent project, not affiliated with pCloud or Anthropic; neither supports it, so problems go to this repository's issues, not to them.
 
@@ -10,10 +10,10 @@ What you end up with:
 
 | Piece | Where | Name |
 |---|---|---|
-| rclone remote holding a pCloud token | Your workstation (copied into a Secret) | `chance-of-files` (your choice) |
+| pCloud app and its OAuth token | pCloud (app); your workstation (token, copied into a Secret) | your choice |
 | Cloudflare Tunnel, no public hostname | Cloudflare | `chance-of-files` |
 | Workers VPC service → `127.0.0.1:8080` | Cloudflare | `chance-of-files` |
-| Pod: core + rclone rcd + cloudflared | Your node, namespace `chance-of-files` | Deployment `chance-of-files` |
+| Pod: core + cloudflared | Your node, namespace `chance-of-files` | Deployment `chance-of-files` |
 | Auth Worker, the connector URL | Cloudflare | `chance-of-files`, at `https://chance-of-files.<subdomain>.workers.dev` |
 | KV namespace | Cloudflare | bound as `OAUTH_KV` |
 | Custom connector | claude.ai | pCloud (your choice) |
@@ -24,7 +24,7 @@ And these files on your workstation, in `~/.config/chance-of-files/` (mode 700; 
 |---|---|
 | `tunnel-token` | The tunnel's `eyJ…` token |
 | `internal-token` | The secret shared by the auth Worker and the core; `apply.sh` makes it if missing |
-| `rc-pass` | rclone's rc password, used only inside the pod; `apply.sh` makes it if missing |
+| `pcloud-token` | The pCloud OAuth token, from `scripts/pcloud-token.sh` |
 | `link-key` | `LINK_KEY`, the key that signs download and upload links, shared by the auth Worker and the core; `apply.sh` makes it if missing |
 | `auth.secrets` | The auth Worker's secrets, for its first deploy only |
 
@@ -33,7 +33,8 @@ And these files on your workstation, in `~/.config/chance-of-files/` (mode 700; 
 - **A node that runs containers**, always on, with about 1.5 GB of RAM free for walks of big folders (a few hundred MB at rest): a Kubernetes or k3s cluster you can reach with `kubectl` (a single-node k3s on a NAS or mini PC is the reference setup), or a plain Docker host ([Running on plain Docker](#running-on-plain-docker)). arm64 and amd64 both work.
 - **A default StorageClass** for the 50 Gi PVC (k3s ships `local-path`), or a PersistentVolume of your own (step 5). The index needs well under 1 GB of it (see [the first walk](#11-the-index-first-walk)).
 - **A Cloudflare account** on the free plan. Your `workers.dev` subdomain is shown under Workers & Pages.
-- **On your workstation:** `kubectl`, `rclone` 1.75 or later, `jq`, `openssl`, `git`, and [mise](https://mise.jdx.dev) (`mise install` in a clone of this repository brings node and wrangler). To build the image yourself: Rust from [rustup](https://rustup.rs) and Python 3; `deploy/build-image.sh` gets cargo-zigbuild and zig through mise. No Docker is needed.
+- **A pCloud app** of your own: create one under [My applications](https://docs.pcloud.com/my_apps/) and keep its Client ID and Client secret in your password manager.
+- **On your workstation:** `kubectl`, `curl`, `python3`, `openssl`, `git`, and [mise](https://mise.jdx.dev) (`mise install` in a clone of this repository brings node and wrangler). To build the image yourself: Rust from [rustup](https://rustup.rs) and Python 3; `deploy/build-image.sh` gets cargo-zigbuild and zig through mise. No Docker is needed.
 
 ```bash
 git clone https://github.com/tywrr/chance-of-files && cd chance-of-files
@@ -41,22 +42,17 @@ mise install
 install -d -m 700 ~/.config/chance-of-files
 ```
 
-## 2. Authorise rclone for pCloud
+## 2. Make a pCloud token
 
-rclone uses its own registered pCloud app, so this works while pCloud's API doesn't hand out tokens to new apps. On a machine with a browser:
-
-```bash
-rclone config create chance-of-files pcloud
-```
-
-It opens pCloud's sign-in page; approve rclone. rclone picks the API host for your account's region (`api.pcloud.com` for US, `eapi.pcloud.com` for EU) and stores it with the token. Check it:
+The core calls pCloud's API itself, signed in through your own pCloud app:
 
 ```bash
-rclone about chance-of-files:
-rclone lsf chance-of-files: --max-depth 1
+scripts/pcloud-token.sh
 ```
 
-Keep that remote: `deploy/k8s/apply.sh` copies its `token` and `hostname` into the cluster Secret. The token gives full access to your pCloud, so treat `~/.config/rclone/rclone.conf` like a password.
+It asks for the app's Client ID and secret (typed, never shown or put on a command line), prints a pCloud sign-in link, and takes back the code pCloud shows (or the whole address it sends you to, if the app has a Redirect URI: pass the same one with `--redirect-uri`). It writes the token to `~/.config/chance-of-files/pcloud-token` (mode 600) and prints your account's API host, `api.pcloud.com` (US) or `eapi.pcloud.com` (Europe), for `[pcloud] api` in step 5.
+
+The secret is needed only for this, once: it never goes to the cluster or the Worker. The token gives full access to your pCloud and doesn't expire; treat the file like a password, and revoke the app in pCloud's settings to cut it off.
 
 ## 3. Create the tunnel
 
@@ -104,7 +100,7 @@ configMapGenerator:
     files: [config.toml]
 ```
 
-Start `config.toml` from [`deploy/k8s/base/config.toml`](../deploy/k8s/base/config.toml); every option is explained in [`config.example.toml`](../config.example.toml). Keep `server.listen = "127.0.0.1:8080"` and the `[rclone]` section as they are: they match the pod. The part to think about is `[policy]`:
+Start `config.toml` from [`deploy/k8s/base/config.toml`](../deploy/k8s/base/config.toml); every option is explained in [`config.example.toml`](../config.example.toml). Keep `server.listen = "127.0.0.1:8080"` and `backend = "pcloud"` as they are, and set `[pcloud] api` to the host `scripts/pcloud-token.sh` printed. The part to think about is `[policy]`:
 
 ```toml
 [policy]
@@ -143,18 +139,18 @@ roots = [
   ```
 - **A guide.** Write an `/AGENTS.md` at the root of your drive saying what each folder is for; its first 8 KiB go into the instructions Claude gets when it connects (`guide.path`).
 
-**Storage.** The base asks the default StorageClass for 50 Gi, mounted at `/var/lib/chance-of-files`. 0.4 keeps `index/index.db` there (tens of MB for a drive of ~140,000 entries; `index_status` shows its size), `state.db` (links, their use log, jobs, the audit log of writes; small, and the one file there that can't be rebuilt), and `staging/`, where uploads (upload-link parts, and `write_file` contents) are assembled before rclone copies them to pCloud; rclone reads them at the same path, so the base mounts the volume, read-only, in the rclone container too. Size the volume for the largest upload you'll make plus the free reserve (`[links]` and `[disk]` in the config); a later release adds the mirror. To use a directory you choose on the node, add a `local` PersistentVolume with a `nodeAffinity` for your node and a patch that sets the PVC's `storageClassName` and `volumeName` to it. Make the directory owned by `65532:65532`, the user every container runs as. `hostPath` volumes are refused by the namespace's `restricted` Pod Security profile.
+**Storage.** The base asks the default StorageClass for 50 Gi, mounted at `/var/lib/chance-of-files`. 0.5 keeps `index/index.db` there (tens of MB for a drive of ~140,000 entries; `index_status` shows its size), `state.db` (links, their use log, jobs, the audit log of writes; small, and the one file there that can't be rebuilt), and `staging/`, where uploads (upload-link parts, and `write_file` contents) are assembled before the core uploads them to pCloud. Size the volume for the largest upload you'll make plus the free reserve (`[links]` and `[disk]` in the config); a later release adds the mirror. To use a directory you choose on the node, add a `local` PersistentVolume with a `nodeAffinity` for your node and a patch that sets the PVC's `storageClassName` and `volumeName` to it. Make the directory owned by `65532:65532`, the user every container runs as. `hostPath` volumes are refused by the namespace's `restricted` Pod Security profile.
 
-## 6. Build the image
+## 6. The image
 
-Until images are published on ghcr.io, build it yourself. `deploy/build-image.sh` cross-compiles a static musl binary with cargo-zigbuild, packs it into an OCI archive (no Docker, no registry), and can import it on a k3s node over ssh:
+Tagged releases are published as `ghcr.io/tywrr/chance-of-files:<version>` for amd64 and arm64 (`.github/workflows/image.yml`), and the base uses that. To build your own instead, `deploy/build-image.sh` cross-compiles a static musl binary with cargo-zigbuild and packs it into an OCI archive (no Docker, no registry), and can import it on a k3s node over ssh:
 
 ```bash
 deploy/build-image.sh --import <node>            # builds for the node's architecture, then k3s ctr images import
 deploy/build-image.sh --arch arm64               # or only build: target/oci/chance-of-files-<version>-arm64.tar
 ```
 
-`--import` needs ssh access to the node and passwordless `sudo` there for `k3s ctr`. On another runtime, copy the archive over and load it with its own tool (`ctr -n k8s.io images import`, `docker load`, or push it to a registry with `skopeo copy oci-archive:…`). The image is `localhost/chance-of-files:<version>`, pulled with `IfNotPresent`, so the node must have it before the pod starts.
+`--import` needs ssh access to the node and passwordless `sudo` there for `k3s ctr`. A self-built image is `localhost/chance-of-files:<version>`; point your overlay's `images:` at it.
 
 ## 7. Deploy the pod
 
@@ -164,10 +160,10 @@ KUBECONFIG=~/.kube/<your-cluster>.yaml RCLONE_REMOTE=chance-of-files deploy/k8s/
 
 It:
 
-1. makes `internal-token`, `rc-pass` and `link-key` in `~/.config/chance-of-files` if they're missing;
-2. applies the Namespace, then creates the Secret `chance-of-files` from those files, the tunnel token and the rclone remote (`create`, not `apply`, so the values don't end up in an annotation; nothing is printed);
+1. makes `internal-token` and `link-key` in `~/.config/chance-of-files` if they're missing;
+2. applies the Namespace, then creates the Secret `chance-of-files` from those files, the tunnel token and the pCloud token (`create`, not `apply`, so the values don't end up in an annotation; nothing is printed);
 3. applies the overlay, waits for the rollout, and waits for cloudflared to log **four** registered tunnel connections;
-4. checks `GET /readyz` through `kubectl port-forward` (it's `200` once rclone answers pCloud).
+4. checks `GET /readyz` through `kubectl port-forward` (it's `200` once pCloud accepts the token).
 
 Set `COF_EXPECT_NODE=<node name>` to make it refuse any other cluster, a guard against the wrong kubeconfig. Without an argument it applies the bare base (default config, image from ghcr.io).
 
@@ -266,7 +262,7 @@ Everything here needs a grant with **Also allow changes** ticked, except downloa
 
 **Protected folders.** Paths in `policy.protected` stay visible, readable, auditable and linkable, but the core refuses, before anything reaches pCloud: any write at or under them; any move or copy into or out of them; and any move, copy or delete of a folder that contains one (so `delete /Backups` is refused while `/Backups/Immich` is protected). `/` itself can't be changed. Hidden paths stay "not found" for writes too, and a folder with a hidden path inside can't be moved, copied or deleted as a whole (work on the files inside instead).
 
-**Background jobs.** A file move, copy or delete happens during the call. A folder move is usually one server-side rename at pCloud, but a folder copy or delete can take minutes, so all three run as rclone jobs: the tool returns a job id, and `job_status` (with the id, or without for recent jobs) says `running`, `done`, `failed` with pCloud's error, or `lost`. When a job finishes, the core re-walks the folders it touched, so listings and audit results catch up. `lost` means rclone restarted while the job ran: the core can't know how far it got, so it re-walks the affected folders; check them with `list_folder live=true` and run the tool again if needed (moves and copies skip what's already there unless `overwrite` is true).
+**Background jobs.** A file move, copy or delete happens during the call. A folder move is usually one server-side rename at pCloud, but a folder copy or delete can take minutes, so copies and deletes of folders run as background jobs (a folder move is one rename): the tool returns a job id, and `job_status` (with the id, or without for recent jobs) says `running`, `done`, `failed` with pCloud's error, or `lost`. When a job finishes, the core re-walks the folders it touched, so listings and audit results catch up. `lost` means the core restarted while the job ran: the core can't know how far it got, so it re-walks the affected folders; check them with `list_folder live=true` and run the tool again if needed (moves and copies skip what's already there unless `overwrite` is true).
 
 **Download links.** Ask for a file or a folder "as a link", or let Duet decide when a file is too big to read in a call. `create_download_link` takes one or more `paths`:
 
@@ -285,37 +281,30 @@ until curl -fsS "$url" | grep -Eq '"state":"(done|failed)"'; do sleep 5; done; c
 rm -f cof-part.*
 ```
 
-Parts go one at a time, in order, each at most 90 MiB (`links.part_bytes`). A part already received is skipped, so if the loop dies, run it again; `curl -I "$url"` shows the committed offset (`Upload-Offset`), `curl "$url"` the whole state as JSON, and a pod restart keeps the staged bytes. After the last part the core uploads the assembled file from `staging/` to pCloud through rclone, checks its size and SHA-1, updates the index, deletes the staging file and closes the link; the `until` line waits for that. If that last step fails, the state says so and `curl -X POST "$url?finish"` retries it. `revoke_link` on an upload deletes what was staged, and so does expiry. Speed is your uplink's: ~11 MiB/s in our measurements.
+Parts go one at a time, in order, each at most 90 MiB (`links.part_bytes`). A part already received is skipped, so if the loop dies, run it again; `curl -I "$url"` shows the committed offset (`Upload-Offset`), `curl "$url"` the whole state as JSON, and a pod restart keeps the staged bytes. After the last part the core uploads the assembled file from `staging/` to pCloud, checks its size and SHA-1, updates the index, deletes the staging file and closes the link; the `until` line waits for that. If that last step fails, the state says so and `curl -X POST "$url?finish"` retries it. `revoke_link` on an upload deletes what was staged, and so does expiry. Speed is your uplink's: ~11 MiB/s in our measurements.
 
 **Watching and revoking.** `list_links` shows each link: its paths, expiry, bytes served against its cap, its bound network and every use (time, address, range, bytes, status). `revoke_link` ends one at once. To kill every link, rotate `LINK_KEY` ([Rotating secrets](#rotating-secrets)). Every write is also in `recent_changes` with `source=own-write`, and in the audit table of `state.db`.
 
 ## Running on plain Docker
 
-The pod is three containers sharing one network namespace, which Docker does with `--network container:`. Load the image (`docker load -i target/oci/chance-of-files-<version>-<arch>.tar`), write a `config.toml` as in step 5, and put the secrets in an env file only root can read, for example `/etc/chance-of-files/env`:
+The pod is two containers sharing one network namespace, which Docker does with `--network container:`. Load the image (`docker pull ghcr.io/tywrr/chance-of-files:<version>`), write a `config.toml` as in step 5, and put the secrets in an env file only root can read, for example `/etc/chance-of-files/env`:
 
 ```bash
 INTERNAL_TOKEN=…
-RC_PASS=…
 LINK_KEY=…                       # the same value as the Worker's LINK_KEY
-RCLONE_RC_PASS=…                 # the same value as RC_PASS
-RCLONE_CONFIG_PCLOUD_TOKEN=…     # rclone config dump | jq -r '."chance-of-files".token'
-RCLONE_CONFIG_PCLOUD_HOSTNAME=api.pcloud.com
+PCLOUD_TOKEN=…                   # ~/.config/chance-of-files/pcloud-token
 TUNNEL_TOKEN=eyJ…
 ```
 
 ```bash
-docker run -d --name cof-rclone --restart unless-stopped --env-file /etc/chance-of-files/env \
-  -v cof-data:/var/lib/chance-of-files:ro \
-  -e RCLONE_RC_USER=core -e RCLONE_CONFIG_PCLOUD_TYPE=pcloud -e RCLONE_CONFIG=/tmp/rclone.conf \
-  rclone/rclone:1.75.2 rcd --rc-addr=127.0.0.1:5572 --rc-serve --tpslimit=8 --rc-job-expire-duration=1h
-docker run -d --name cof-core --restart unless-stopped --network container:cof-rclone --env-file /etc/chance-of-files/env \
+docker run -d --name cof-core --restart unless-stopped --env-file /etc/chance-of-files/env \
   -v /etc/chance-of-files/config.toml:/etc/chance-of-files/config.toml:ro -v cof-data:/var/lib/chance-of-files \
-  localhost/chance-of-files:0.4.0
-docker run -d --name cof-cloudflared --restart unless-stopped --network container:cof-rclone --env-file /etc/chance-of-files/env \
+  ghcr.io/tywrr/chance-of-files:0.5.0
+docker run -d --name cof-cloudflared --restart unless-stopped --network container:cof-core --env-file /etc/chance-of-files/env \
   cloudflare/cloudflared:2026.10.2 tunnel --no-autoupdate --protocol quic run
 ```
 
-rclone mounts the data volume read-only at the same path as the core because it uploads from `staging/` there; `--rc-job-expire-duration=1h` (as in the base) keeps finished folder jobs visible across a core restart. Every container sees every secret this way; that's acceptable on a host only you use, and the Kubernetes setup gives each container only its own. Publish no ports: cloudflared dials out.
+Both containers see every secret this way; that's acceptable on a host only you use, and the Kubernetes setup gives each container only its own. Publish no ports: cloudflared dials out.
 
 ## Troubleshooting
 
@@ -324,7 +313,6 @@ Start with the pod:
 ```bash
 kubectl -n chance-of-files get pods
 kubectl -n chance-of-files logs deploy/chance-of-files -c core --tail=50
-kubectl -n chance-of-files logs deploy/chance-of-files -c rclone --tail=50
 kubectl -n chance-of-files logs deploy/chance-of-files -c cloudflared | grep -i -e registered -e error
 ```
 
@@ -335,7 +323,7 @@ kubectl -n chance-of-files logs deploy/chance-of-files -c cloudflared | grep -i 
 
 ### Tools fail with "backend unavailable", or `/readyz` answers 503
 
-The core can't reach pCloud through rclone. Look at rclone's log. A revoked or expired token: `rclone config reconnect chance-of-files:` on your workstation, then `deploy/k8s/apply.sh --rotate my-overlay`. A rate limit: wait; `--tpslimit=8` keeps normal use well under it.
+The core can't reach pCloud. Look at the core's log (`kubectl -n chance-of-files logs deploy/chance-of-files -c core`). "pCloud refused the access token": the app was revoked or the token is for the other region; run `scripts/pcloud-token.sh` again, check `[pcloud] api`, then `deploy/k8s/apply.sh --rotate my-overlay`.
 
 ### "Couldn't reach the MCP server", or a 502/504 from the Worker
 
@@ -347,7 +335,7 @@ cloudflared needs outbound UDP 7844 (QUIC). The NetworkPolicy allows it; a firew
 
 ### Index results look stale, or `index_status` shows an error
 
-Each result header says when its root was last walked. If that's older than its `every` plus a few minutes, look at `index_status`: `last_error` is the walk's failure, and `backend unhealthy since …` means rclone or pCloud isn't answering (see the previous section). A held mass removal doesn't stop walks; it only holds removals until you confirm ([the first walk](#11-the-index-first-walk)). The core's log has the walks too: `kubectl -n chance-of-files logs deploy/chance-of-files -c core | grep -i walk`.
+Each result header says when its root was last walked. If that's older than its `every` plus a few minutes, look at `index_status`: `last_error` is the walk's failure, and `backend unhealthy since …` means pCloud isn't answering (see the previous section). A held mass removal doesn't stop walks; it only holds removals until you confirm ([the first walk](#11-the-index-first-walk)). The core's log has the walks too: `kubectl -n chance-of-files logs deploy/chance-of-files -c core | grep -i walk`.
 
 If the core restarts during a walk, look at `kubectl -n chance-of-files describe pod` for `OOMKilled`: raise the core's memory limit in your overlay (the base sets 2 Gi).
 
@@ -384,6 +372,14 @@ deploy/k8s/apply.sh my-overlay
 mise run deploy:auth
 ```
 
+### From 0.4 to 0.5
+
+0.5 drops the rclone container: the core calls pCloud's API with your own app's token, and follows pCloud's change feed, so changes made in pCloud's apps reach the index in about a minute.
+
+1. **Token.** Run `scripts/pcloud-token.sh` (step 2). Until you do, the old Secret's `pcloud-token` (rclone's token, JSON) also works: the core takes the `access_token` out of it.
+2. **Config.** Your overlay replaces the whole `config.toml`: add `backend = "pcloud"` under `[server]` and a `[pcloud]` section with `api` set to your region's host (see the base), and drop `[rclone]`.
+3. Bump `ref=v0.5.0` and `newTag: "0.5.0"`, then `deploy/k8s/apply.sh --rotate my-overlay` so the Secret gets the new token (it no longer needs `rc-pass` or `pcloud-hostname`). The data volume, index and tunnel stay as they are. Jobs that were running in rclone when the pod restarts show as `lost`; the core re-walks what they touched.
+
 ### From 0.3 to 0.4
 
 0.4 adds the write tools, jobs and links. The data volume, index and tunnel stay as they are.
@@ -409,9 +405,8 @@ mise run deploy:auth
 |---|---|
 | `OWNER_PASSPHRASE` | `(cd auth && npx wrangler secret put OWNER_PASSPHRASE -c wrangler.personal.jsonc)`. Connections already approved keep working until their refresh tokens expire or you delete their grants ([auth/README.md](../auth/README.md)). |
 | Internal token | Write a new value to `~/.config/chance-of-files/internal-token` (`openssl rand -hex 32`), run `deploy/k8s/apply.sh --rotate my-overlay`, then put it on the Worker as under [Connect loops back to sign-in](#connect-loops-back-to-sign-in-or-every-tool-call-fails-with-401). Tool calls fail in between. |
-| `rc-pass` | Delete the file and run `deploy/k8s/apply.sh --rotate my-overlay`; it never leaves the pod. |
 | `LINK_KEY` | Rotating it revokes every link at once, which is also how you kill them all in a hurry. Delete `link-key` (`apply.sh` makes a new one) or write `openssl rand -hex 32` into it, run `deploy/k8s/apply.sh --rotate my-overlay`, then `(cd auth && tr -d '\n' < ~/.config/chance-of-files/link-key \| npx wrangler secret put LINK_KEY -c wrangler.personal.jsonc)`. Until both have the new key, new links fail with `403`; tool calls are unaffected. |
-| pCloud token | `rclone config reconnect chance-of-files:`, then `deploy/k8s/apply.sh --rotate my-overlay`. |
+| pCloud token | `scripts/pcloud-token.sh`, then `deploy/k8s/apply.sh --rotate my-overlay`; revoke the old one in pCloud's settings under apps. |
 | Tunnel token | **Networking > Tunnels**, the tunnel, **Rotate token**; save the new `eyJ…` token to `tunnel-token`, then `deploy/k8s/apply.sh --rotate my-overlay`. The tunnel ID doesn't change, so the VPC service needs nothing. |
 
 ## Teardown
@@ -420,7 +415,7 @@ mise run deploy:auth
 2. The pod: `kubectl delete namespace chance-of-files` (and any PersistentVolume you made; a `Retain` one keeps its directory on the node).
 3. The Worker: `(cd auth && npx wrangler delete -c wrangler.personal.jsonc)`; its KV namespace: `npx wrangler kv namespace list`, then `npx wrangler kv namespace delete --namespace-id <ID>`.
 4. The VPC service (`npx wrangler vpc service delete <SERVICE_ID>`) and the tunnel (**Workers VPC > Tunnels**).
-5. Locally: `rm -r ~/.config/chance-of-files`, and `rclone config delete chance-of-files` if nothing else uses the remote.
+5. Locally: `rm -r ~/.config/chance-of-files`; in pCloud, revoke the app's access.
 
 ## Moving from 0.1
 
