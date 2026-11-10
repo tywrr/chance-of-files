@@ -298,6 +298,40 @@ impl PcloudStorage {
         Ok(())
     }
 
+    /// Everything under `dir` (nothing excluded there): one recursive listing, or, when that
+    /// answer is over `max_listing_bytes`, one level here and the same for each subfolder, so a
+    /// huge tree costs more calls instead of failing.
+    fn walk_whole<'a>(
+        &'a self,
+        dir: &'a CheckedPath,
+        each: &'a mut (dyn FnMut(Entry) + Send),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), StorageError>> + Send + 'a>> {
+        Box::pin(async move {
+            // Entries are buffered so a listing cut off by the cap hands nothing over twice.
+            let mut whole = Vec::new();
+            match self.list_each(dir, true, &mut |e| whole.push(e)).await {
+                Ok(()) => {
+                    whole.into_iter().for_each(&mut *each);
+                    return Ok(());
+                }
+                Err(StorageError::TooManyEntries(_)) => {}
+                Err(e) => return Err(e),
+            }
+            drop(whole);
+            let children = self.list(dir).await?;
+            let folders: Vec<String> = children
+                .iter()
+                .filter(|e| e.is_dir)
+                .map(|e| e.name.clone())
+                .collect();
+            children.into_iter().for_each(&mut *each);
+            for name in folders {
+                self.walk_whole(&dir.child(&name), &mut *each).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// `stat` only knows files; a folder is looked up with a one-level `listfolder`.
     async fn stat_meta(&self, path: &CheckedPath) -> Result<Meta, StorageError> {
         let params = [("path", path.as_str().to_owned())];
@@ -553,7 +587,7 @@ impl Storage for PcloudStorage {
         if excluded.any_below(root.as_str()) {
             return split_walk_each(self, root, exclude, each).await;
         }
-        self.list_each(root, true, each).await
+        self.walk_whole(root, each).await
     }
 
     async fn stat(&self, path: &CheckedPath, with_hash: bool) -> Result<Entry, StorageError> {

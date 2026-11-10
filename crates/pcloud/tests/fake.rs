@@ -379,6 +379,39 @@ async fn walks_around_hidden_folders() {
 }
 
 #[tokio::test]
+async fn big_trees_are_walked_a_level_at_a_time() {
+    let (_, fake) = start().await;
+    let addr = fake.lock().unwrap().host.clone();
+    // Big enough for one level of any folder, too small for a recursive listing of /.
+    let storage = PcloudStorage::new(PcloudConfig {
+        api: format!("http://{addr}"),
+        token: TOKEN.into(),
+        max_listing_bytes: 900,
+        staging: None,
+    })
+    .unwrap();
+    let p = policy();
+    let mut paths: Vec<String> = storage
+        .walk(&p.check("/").unwrap(), &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    paths.sort();
+    let mut expected: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .tree
+        .keys()
+        .filter(|k| *k != "/")
+        .cloned()
+        .collect();
+    expected.sort();
+    assert_eq!(paths, expected);
+}
+
+#[tokio::test]
 async fn stats_files_and_folders() {
     let (storage, _) = start().await;
     let p = policy();

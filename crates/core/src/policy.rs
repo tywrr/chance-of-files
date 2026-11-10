@@ -36,8 +36,9 @@ impl CheckedPath {
     }
 
     /// `name` inside this folder. The caller vouches that `name` isn't hidden (it came from
-    /// a listing the policy filtered, or isn't excluded).
-    pub(crate) fn child(&self, name: &str) -> Self {
+    /// a listing the policy filtered, or isn't excluded): backends use it only below a folder
+    /// they were asked to walk with nothing excluded.
+    pub fn child(&self, name: &str) -> Self {
         if self.is_root() {
             Self(format!("/{name}"))
         } else {
