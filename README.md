@@ -4,6 +4,10 @@
 
 Let **Claude** read and organize the files in your **pCloud**: text and images, folders and big transfers, from claude.ai, the Claude apps, Claude Code and **Claude Duet**, through a custom connector you host yourself.
 
+It was built mainly for **Claude Duet**: Duet runs on an ephemeral cloud computer that can't reach your home network, keep long-lived credentials, or run your local CLI tools and stdio MCP servers. Hosting a remote MCP connector behind an OAuth Worker bridges that gap, and works anywhere remote MCP over Streamable HTTP is supported—tested with Claude Duet, claude.ai, the Claude apps, and Claude Code, and compatible in principle (untested) with other MCP clients and ambient agents like ChatGPT / ChatGPT Dots, Gemini Tasks, Grok Bot, Cursor, VS Code, or Codex (local loopback clients work out of the box; hosted services need their callback URL added to `ALLOWED_REDIRECT_URIS` in `auth/`).
+
+Sister project to [Chance of PIM](https://github.com/tywrr/chance-of-pim) (IMAP/SMTP mail, CalDAV calendars/tasks, and CardDAV contacts), built with the same architecture.
+
 pCloud has an [official MCP server](https://mcp.pcloud.com/mcp), and it's good at organizing files, but none of its tools return what's inside one, and none can tell you where your space went. Chance of Files fills those gaps: Claude can list, search and read text files and images anywhere in your drive, except the folders you hide, and audit the whole drive from a metadata index the core keeps itself: the biggest folders and files, duplicates, what changed lately, which file types take the space. Since 0.4 it can also change things, only on connections you allow to, and with Claude asking you before each change: create folders, move, rename, copy, write small files, and delete to pCloud's trash. And it hands out short-lived download and upload links, so Claude Duet's cloud computer can move gigabytes in and out with `curl`.
 
 It has two halves:
